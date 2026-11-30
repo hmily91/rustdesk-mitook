@@ -1,0 +1,24 @@
+services:
+  mitook:
+    image: hamily/mitook:latest
+    # 若想本地构建，取消下一行注释并注释掉 image
+    # build: .
+    container_name: mitook
+    restart: unless-stopped
+    ports:
+      - "7788:7788"
+    environment:
+      MITOOK_PORT: "7788"
+      MITOOK_DATA_DIR: /data
+      MITOOK_CODE_TTL: "300"
+      MITOOK_MAX_ATTEMPTS: "5"
+      # 强烈建议设置，管理界面需在 URL 加 ?token=xxx 或请求头 X-Admin-Token
+      MITOOK_ADMIN_TOKEN: "change-me-please"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7788/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
