@@ -10,7 +10,7 @@ services:
     environment:
       MITOOK_PORT: "7788"
       MITOOK_DATA_DIR: /data
-      MITOOK_CODE_TTL: "300"
+      MITOOK_CODE_TTL: "300"   # 授权码默认有效期（秒），可在管理界面按分钟覆盖
       MITOOK_MAX_ATTEMPTS: "5"
       # 强烈建议设置，管理界面需在 URL 加 ?token=xxx 或请求头 X-Admin-Token
       MITOOK_ADMIN_TOKEN: "change-me-please"

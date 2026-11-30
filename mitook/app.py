@@ -33,13 +33,16 @@ DATA_DIR = Path(os.environ.get("MITOOK_DATA_DIR", "/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "mitook.db"
 
-CODE_TTL_SECONDS = int(os.environ.get("MITOOK_CODE_TTL", "300"))      # 授权码 5 分钟有效
+# 授权码有效期：优先取环境变量（秒），也可在管理界面按「分钟」随时调整
+CODE_TTL_DEFAULT_MINUTES = max(1, int(os.environ.get("MITOOK_CODE_TTL", "300")) // 60 or 5)
+CODE_TTL_MIN_MINUTES = 1
+CODE_TTL_MAX_MINUTES = 1440                                            # 上限 24 小时
 MAX_ATTEMPTS = int(os.environ.get("MITOOK_MAX_ATTEMPTS", "5"))        # 最多尝试 5 次
 SESSION_TTL_DAYS = int(os.environ.get("MITOOK_SESSION_TTL_DAYS", "3650"))
 ADMIN_TOKEN = os.environ.get("MITOOK_ADMIN_TOKEN", "")                # 可选：管理界面访问令牌
 INTERNAL_TOKEN = os.environ.get("MITOOK_INTERNAL_TOKEN", "")          # 供 hbbs 准入查询
 
-app = FastAPI(title="mitook Authorization Service", version="1.0.0")
+app = FastAPI(title="mitook Authorization Service", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -135,11 +138,21 @@ def init_db() -> None:
                 created_at  TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS settings (
+                key         TEXT PRIMARY KEY,
+                value       TEXT NOT NULL,
+                updated_at  TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_devices_status ON devices(status);
             CREATE INDEX IF NOT EXISTS idx_codes_expiry   ON auth_codes(expires_at);
             CREATE INDEX IF NOT EXISTS idx_events_time    ON auth_events(created_at);
             """
         )
+        # 兼容旧库：为 auth_codes 补 ttl_seconds 列（记录该码实际配置的有效期）
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(auth_codes)").fetchall()}
+        if "ttl_seconds" not in cols:
+            c.execute("ALTER TABLE auth_codes ADD COLUMN ttl_seconds INTEGER NOT NULL DEFAULT 0")
         c.execute(
             "INSERT OR IGNORE INTO software_registry (name, display_name, description, created_at) VALUES (?,?,?,?)",
             ("rustdesk", "RustDesk", "远程桌面客户端", _now()),
@@ -147,6 +160,38 @@ def init_db() -> None:
 
 
 init_db()
+
+
+# ---------------------------------------------------------------------------
+# 运行时设置（可持久化，无需重启）
+# ---------------------------------------------------------------------------
+def _get_setting(c: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def _set_setting(c: sqlite3.Connection, key: str, value: str) -> None:
+    c.execute(
+        """INSERT INTO settings (key, value, updated_at) VALUES (?,?,?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+        (key, value, _now()),
+    )
+
+
+def _clamp_ttl(minutes: int) -> int:
+    return max(CODE_TTL_MIN_MINUTES, min(CODE_TTL_MAX_MINUTES, int(minutes)))
+
+
+def get_code_ttl_minutes(c: Optional[sqlite3.Connection] = None) -> int:
+    """当前生效的授权码有效期（分钟）。数据库设置优先，其次环境变量默认值。"""
+    if c is not None:
+        raw = _get_setting(c, "code_ttl_minutes", "")
+        try:
+            return _clamp_ttl(int(raw)) if raw else CODE_TTL_DEFAULT_MINUTES
+        except ValueError:
+            return CODE_TTL_DEFAULT_MINUTES
+    with db() as conn:
+        return get_code_ttl_minutes(conn)
 
 
 def _log(c: sqlite3.Connection, software: str, device_id: str, event: str, detail: str = "") -> None:
@@ -182,6 +227,10 @@ class SoftwareIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     display_name: str = Field(..., min_length=1, max_length=128)
     description: str = ""
+
+
+class SettingsIn(BaseModel):
+    code_ttl_minutes: int = Field(..., ge=CODE_TTL_MIN_MINUTES, le=CODE_TTL_MAX_MINUTES)
 
 
 # ---------------------------------------------------------------------------
@@ -307,18 +356,21 @@ def challenge(payload: ChallengeIn, request: Request) -> Dict[str, Any]:
             c.execute("UPDATE auth_codes SET used=1 WHERE id=?", (existing["id"],))
 
         token = secrets.token_urlsafe(32)
+        ttl_seconds = get_code_ttl_minutes(c) * 60
         c.execute(
-            """INSERT INTO auth_codes (code, software, device_id, challenge_token, expires_at, created_at)
-               VALUES ('',?,?,?,?,?)""",
+            """INSERT INTO auth_codes (code, software, device_id, challenge_token, expires_at, created_at, ttl_seconds)
+               VALUES ('',?,?,?,?,?,?)""",
             (software, device_id, token,
-             (now_dt + timedelta(seconds=CODE_TTL_SECONDS)).isoformat(timespec="seconds"),
-             _now()),
+             (now_dt + timedelta(seconds=ttl_seconds)).isoformat(timespec="seconds"),
+             _now(), ttl_seconds),
         )
-        _log(c, software, device_id, "challenge_created", f"token={token[:8]}...")
+        _log(c, software, device_id, "challenge_created",
+             f"token={token[:8]}... ttl={ttl_seconds // 60}分钟")
         return {
             "status": "pending",
             "challenge_token": token,
-            "expires_in": CODE_TTL_SECONDS,
+            "expires_in": ttl_seconds,
+            "ttl_minutes": ttl_seconds // 60,
             "message": "等待管理员输入 4 位授权码",
         }
 
@@ -443,7 +495,7 @@ def admin_pending(request: Request) -> List[Dict[str, Any]]:
     with db() as c:
         rows = c.execute(
             """SELECT d.*, ac.challenge_token, ac.expires_at, ac.attempts, ac.used, ac.code,
-                      s.display_name AS software_display
+                      ac.ttl_seconds, s.display_name AS software_display
                FROM devices d
                JOIN auth_codes ac ON ac.software=d.software AND ac.device_id=d.device_id
                LEFT JOIN software_registry s ON d.software=s.name
@@ -451,20 +503,32 @@ def admin_pending(request: Request) -> List[Dict[str, Any]]:
                ORDER BY d.last_seen DESC"""
         ).fetchall()
         result = []
+        now = datetime.now(timezone.utc)
         for r in rows:
             item = dict(r)
             expiry = _parse(item.get("expires_at"))
-            item["expired"] = bool(expiry and datetime.now(timezone.utc) > expiry)
+            item["expired"] = bool(expiry and now > expiry)
             item["code_generated"] = bool(item.get("code"))
+            item["remaining_seconds"] = max(0, int((expiry - now).total_seconds())) if expiry else 0
+            item["ttl_minutes"] = (item.get("ttl_seconds") or 0) // 60
             item.pop("code", None)  # 绝不把已生成的码回传列表
             result.append(item)
         return result
 
 
 @app.post("/api/admin/authorize")
-def admin_authorize(request: Request, challenge_token: str) -> Dict[str, Any]:
-    """管理员批准授权：生成 4 位随机码。仅本次返回明文。"""
+def admin_authorize(request: Request, challenge_token: str, ttl_minutes: Optional[int] = None) -> Dict[str, Any]:
+    """
+    管理员批准授权：生成 4 位随机码。仅本次返回明文。
+
+    ttl_minutes 可选：本次授权码单独指定有效期（分钟），不传则用全局设置。
+    """
     _check_admin(request)
+    if ttl_minutes is not None and not (CODE_TTL_MIN_MINUTES <= ttl_minutes <= CODE_TTL_MAX_MINUTES):
+        raise HTTPException(
+            status_code=400,
+            detail=f"有效期超出范围，应为 {CODE_TTL_MIN_MINUTES}–{CODE_TTL_MAX_MINUTES} 分钟",
+        )
     with db() as c:
         rec = c.execute(
             "SELECT * FROM auth_codes WHERE challenge_token=?", (challenge_token,)
@@ -474,30 +538,30 @@ def admin_authorize(request: Request, challenge_token: str) -> Dict[str, Any]:
         if rec["used"]:
             raise HTTPException(status_code=409, detail="该请求已完成授权")
 
-        if rec["code"]:
+        minutes = _clamp_ttl(ttl_minutes if ttl_minutes is not None else get_code_ttl_minutes(c))
+        ttl_seconds = minutes * 60
+        expires_at = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat(timespec="seconds")
+
+        expiry = _parse(rec["expires_at"])
+        still_valid = bool(rec["code"] and expiry and datetime.now(timezone.utc) <= expiry)
+        if still_valid:
+            # 码仍有效：沿用原码，只按新设置续期
             code = rec["code"]
-            expiry = _parse(rec["expires_at"])
-            if expiry and datetime.now(timezone.utc) > expiry:
-                # 过期则重新生成并延长窗口
-                code = f"{secrets.randbelow(10000):04d}"
-                c.execute(
-                    "UPDATE auth_codes SET code=?, attempts=0, expires_at=? WHERE id=?",
-                    (code,
-                     (datetime.now(timezone.utc) + timedelta(seconds=CODE_TTL_SECONDS)).isoformat(timespec="seconds"),
-                     rec["id"]),
-                )
         else:
+            # 未生成或已过期：重新生成
             code = f"{secrets.randbelow(10000):04d}"
-            c.execute(
-                "UPDATE auth_codes SET code=?, attempts=0, expires_at=? WHERE id=?",
-                (code,
-                 (datetime.now(timezone.utc) + timedelta(seconds=CODE_TTL_SECONDS)).isoformat(timespec="seconds"),
-                 rec["id"]),
-            )
-        _log(c, rec["software"], rec["device_id"], "code_generated", f"token={challenge_token[:8]}...")
+
+        c.execute(
+            "UPDATE auth_codes SET code=?, attempts=0, expires_at=?, ttl_seconds=? WHERE id=?",
+            (code, expires_at, ttl_seconds, rec["id"]),
+        )
+        _log(c, rec["software"], rec["device_id"], "code_generated",
+             f"token={challenge_token[:8]}... 有效期={minutes}分钟")
         return {
             "code": code,
-            "expires_in": CODE_TTL_SECONDS,
+            "expires_in": ttl_seconds,
+            "ttl_minutes": minutes,
+            "expires_at": expires_at,
             "software": rec["software"],
             "device_id": rec["device_id"],
         }
@@ -552,6 +616,29 @@ def admin_delete_software(name: str, request: Request) -> Dict[str, Any]:
     with db() as c:
         c.execute("DELETE FROM software_registry WHERE name=?", (name,))
         return {"status": "ok"}
+
+
+@app.get("/api/admin/settings")
+def admin_get_settings(request: Request) -> Dict[str, Any]:
+    _check_admin(request)
+    with db() as c:
+        return {
+            "code_ttl_minutes": get_code_ttl_minutes(c),
+            "code_ttl_min": CODE_TTL_MIN_MINUTES,
+            "code_ttl_max": CODE_TTL_MAX_MINUTES,
+            "max_attempts": MAX_ATTEMPTS,
+        }
+
+
+@app.put("/api/admin/settings")
+def admin_put_settings(payload: SettingsIn, request: Request) -> Dict[str, Any]:
+    """修改授权码有效期（分钟），立即生效且持久化。"""
+    _check_admin(request)
+    minutes = _clamp_ttl(payload.code_ttl_minutes)
+    with db() as c:
+        _set_setting(c, "code_ttl_minutes", str(minutes))
+        _log(c, "-", "-", "settings_changed", f"授权码有效期={minutes}分钟")
+    return {"status": "ok", "code_ttl_minutes": minutes}
 
 
 @app.get("/api/admin/events")

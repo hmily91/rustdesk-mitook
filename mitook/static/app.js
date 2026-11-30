@@ -29,6 +29,14 @@ function fmt(ts) {
   return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+let ttlLoaded = false;
+
+function fmtLeft(sec) {
+  sec = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m > 0 ? `${m} 分 ${s} 秒` : `${s} 秒`;
+}
+
 async function loadAll() {
   try {
     const [stats, pending, devices, software, events] = await Promise.all([
@@ -47,6 +55,18 @@ async function loadAll() {
     $('healthDot').className = 'status-dot on';
     $('healthText').textContent = '服务正常';
 
+    if (!ttlLoaded) {
+      try {
+        const st = await api('/api/admin/settings');
+        $('ttlInput').value = st.code_ttl_minutes;
+        $('ttlInput').min = st.code_ttl_min;
+        $('ttlInput').max = st.code_ttl_max;
+        $('ttlTip').textContent =
+          `当前默认 ${st.code_ttl_minutes} 分钟 · 单次生成时可按此处数值临时覆盖（${st.code_ttl_min}–${st.code_ttl_max} 分钟）`;
+        ttlLoaded = true;
+      } catch { /* 设置接口不可用时忽略，仍可生成授权码 */ }
+    }
+
     $('pendingBody').innerHTML = pending.length ? pending.map(p => `
       <tr>
         <td><span class="tag authorized">${esc(p.software_display || p.software)}</span></td>
@@ -57,7 +77,9 @@ async function loadAll() {
         <td>${fmt(p.last_seen)}</td>
         <td>${p.expired
             ? '<span class="tag expired">已过期</span>'
-            : p.code_generated ? '<span class="tag pending">码已生成</span>' : '<span class="tag pending">等待授权</span>'}</td>
+            : p.code_generated
+              ? `<span class="tag pending">待输入 · 余 ${fmtLeft(p.remaining_seconds)}</span>`
+              : '<span class="tag pending">等待授权</span>'}</td>
         <td><button class="btn primary sm" onclick="doAuthorize('${esc(p.challenge_token)}', '${esc(p.device_name || p.device_id)}')">
             ${p.expired ? '重新生成' : '生成授权码'}</button></td>
       </tr>`).join('') : '<tr><td colspan="8" class="empty">暂无待授权设备</td></tr>';
@@ -106,10 +128,18 @@ function renderDevices(list) {
 }
 
 async function doAuthorize(token, device) {
+  const minutes = parseInt($('ttlInput').value, 10);
+  if (!Number.isFinite(minutes) || minutes < 1 || minutes > 1440) {
+    toast('有效期请填 1–1440 之间的整数分钟');
+    return;
+  }
   try {
-    const r = await api('/api/admin/authorize?challenge_token=' + encodeURIComponent(token), { method: 'POST' });
+    const r = await api('/api/admin/authorize?challenge_token=' + encodeURIComponent(token)
+      + '&ttl_minutes=' + encodeURIComponent(minutes), { method: 'POST' });
     $('modalDevice').textContent = `${r.software} · ${device}`;
     $('modalCode').textContent = r.code;
+    $('modalHint').innerHTML =
+      `请将这 4 位数字告知用户，<b>${r.ttl_minutes} 分钟</b>内有效，最多尝试 5 次。<br>此码仅显示一次，关闭后无法再次查看。`;
     $('codeModal').dataset.code = r.code;
     $('codeModal').classList.remove('hidden');
     await loadAll();
@@ -141,6 +171,21 @@ document.querySelectorAll('.tab').forEach(tab => {
 });
 
 $('refreshBtn').onclick = loadAll;
+$('ttlSaveBtn').onclick = async () => {
+  const minutes = parseInt($('ttlInput').value, 10);
+  if (!Number.isFinite(minutes) || minutes < 1 || minutes > 1440) {
+    toast('有效期请填 1–1440 之间的整数分钟');
+    return;
+  }
+  try {
+    const r = await api('/api/admin/settings', {
+      method: 'PUT', body: JSON.stringify({ code_ttl_minutes: minutes }) });
+    $('ttlTip').textContent =
+      `当前默认 ${r.code_ttl_minutes} 分钟 · 单次生成时可按此处数值临时覆盖（1–1440 分钟）`;
+    toast(`已保存：授权码默认有效期 ${r.code_ttl_minutes} 分钟`);
+    await loadAll();
+  } catch (e) { toast('保存失败: ' + e.message); }
+};
 $('deviceSearch').oninput = () => renderDevices(allDevices);
 $('modalClose').onclick = () => $('codeModal').classList.add('hidden');
 $('copyCodeBtn').onclick = async () => {

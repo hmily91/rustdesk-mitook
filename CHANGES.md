@@ -41,6 +41,14 @@ Docker Hub 镜像：`hamily/mitook:latest`、`hamily/mitook:1.0.0`
 `.github/workflows/flutter-tag.yml`：增加 `permissions: contents: write`，支持 `workflow_dispatch` 手动构建。
 沿用官方 `flutter-build.yml` 构建 Windows exe 与 Android apk，产物发布到 GitHub Release。
 
+## 5. mitook 授权码有效期可配置（v1.1.0）
+
+- 新增 `settings` 表，`code_ttl_minutes` 持久化，**改完立即生效、无需重启**。
+- 管理界面「待授权」页顶部可填 **1–1440 分钟**：`保存为默认` 写入全局；直接点「生成授权码」则按输入框数值**单次覆盖**。
+- `POST /api/admin/authorize` 新增 `ttl_minutes` 参数；`auth_codes.ttl_seconds` 记录每个码的实际时长，列表显示「待输入 · 余 X 分 Y 秒」。
+- 码仍有效时重复生成 → **沿用原码、只续期**，不会作废用户已收到的码。
+- 新增 `GET/PUT /api/admin/settings`；设置变更与每次生成均写入授权日志。
+
 ## 客户端默认地址
 
 | 项 | 值 |

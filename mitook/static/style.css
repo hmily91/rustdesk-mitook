@@ -106,3 +106,18 @@ td.id { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: 
   .wrap { padding: 0 14px; }
   .topbar { padding: 0 16px; }
 }
+
+/* ---- 授权码有效期设置条 ---- */
+.setting-bar {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 12px 16px; margin: 0 0 4px;
+  background: #f8faff; border: 1px solid var(--line); border-radius: 10px;
+}
+.setting-item { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); }
+.setting-item input {
+  width: 88px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px;
+  font-size: 13px; color: var(--text); outline: none; background: #fff;
+}
+.setting-item input:focus { border-color: var(--brand); }
+.setting-item .unit { color: var(--muted); font-size: 12px; }
+.setting-tip { color: var(--muted); font-size: 12px; }
