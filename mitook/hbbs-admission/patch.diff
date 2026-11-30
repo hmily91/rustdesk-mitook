@@ -1,0 +1,21 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,4 @@
++mod mitook_admission;
+ use hbb_common::{config::RENDEZVOUS_PORT, log, tokio};
+ use std::sync::Arc;
+
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -342,6 +342,12 @@
+                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                     if rk.uuid.is_empty() || rk.pk.is_empty() {
+                         return Ok(());
+                     }
++                    // mitook: 服务端准入门禁。未授权设备直接丢弃，
++                    // 客户端破解与否都不影响这道防线。
++                    if !crate::mitook_admission::is_authorized(&rk.uuid).await {
++                        return Ok(());
++                    }
+                     let id = rk.id;
+                     let ip = addr.ip().to_string();

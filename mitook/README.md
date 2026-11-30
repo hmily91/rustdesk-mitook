@@ -26,6 +26,7 @@ docker run -d \
 | `MITOOK_CODE_TTL` | `300` | 授权码有效期（秒） |
 | `MITOOK_MAX_ATTEMPTS` | `5` | 单个授权码最多尝试次数 |
 | `MITOOK_ADMIN_TOKEN` | 空 | 管理接口令牌，空表示不鉴权 |
+| `MITOOK_INTERNAL_TOKEN` | 空 | 供 hbbs 准入查询的内部令牌（见 `hbbs-admission/`） |
 
 ## 客户端接入流程
 

@@ -37,6 +37,7 @@ CODE_TTL_SECONDS = int(os.environ.get("MITOOK_CODE_TTL", "300"))      # 授权�
 MAX_ATTEMPTS = int(os.environ.get("MITOOK_MAX_ATTEMPTS", "5"))        # 最多尝试 5 次
 SESSION_TTL_DAYS = int(os.environ.get("MITOOK_SESSION_TTL_DAYS", "3650"))
 ADMIN_TOKEN = os.environ.get("MITOOK_ADMIN_TOKEN", "")                # 可选：管理界面访问令牌
+INTERNAL_TOKEN = os.environ.get("MITOOK_INTERNAL_TOKEN", "")          # 供 hbbs 准入查询
 
 app = FastAPI(title="mitook Authorization Service", version="1.0.0")
 
@@ -200,6 +201,41 @@ def _check_admin(request: Request) -> None:
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
     return {"status": "ok", "service": "mitook", "time": _now()}
+
+
+@app.get("/api/internal/authorized")
+def internal_authorized(request: Request, software: str = "rustdesk", device_id: str = "") -> Dict[str, Any]:
+    """
+    服务端准入口：供自建 hbbs 在 register_pk 时查询。
+
+    只有 mitook 中状态为 authorized 且会话令牌有效的设备才返回 authorized=true。
+    这是「破解客户端也没用」的真正防线。需要 X-Internal-Token 头。
+    """
+    expected = INTERNAL_TOKEN or ADMIN_TOKEN
+    if not expected:
+        raise HTTPException(status_code=503, detail="内部令牌未配置")
+    supplied = request.headers.get("X-Internal-Token", "")
+    if not secrets.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="内部令牌无效")
+    if not device_id:
+        return {"authorized": False}
+
+    with db() as c:
+        session = c.execute(
+            "SELECT * FROM auth_sessions WHERE software=? AND device_id=?",
+            (software.strip().lower(), device_id.strip()),
+        ).fetchone()
+        device = c.execute(
+            "SELECT status FROM devices WHERE software=? AND device_id=?",
+            (software.strip().lower(), device_id.strip()),
+        ).fetchone()
+    ok = bool(
+        session
+        and device
+        and device["status"] == "authorized"
+        and len(session["token"]) >= 32
+    )
+    return {"authorized": ok, "software": software, "device_id": device_id}
 
 
 @app.post("/api/v1/auth/challenge")
