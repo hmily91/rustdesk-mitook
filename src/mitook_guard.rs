@@ -104,10 +104,12 @@ async fn validate_remote(token: &str, device_id: &str) -> bool {
 /// 后台轮询授权状态。UI 通过 `mainSetOption` 写入令牌后，最多 5 秒内生效，
 /// 无需重启服务。
 pub fn start_mitook_guard() {
-    tokio::spawn(async move {
+    hbb_common::tokio::spawn(async move {
         loop {
             let token = Config::get_option(SESSION_KEY);
-            let device_id = hbb_common::get_uuid();
+            // 必须与 Dart 端 `bind.mainGetUuid()` 完全一致（base64 编码的同一字符串），
+            // 否则服务端按 device_id 查不到会话，会把已授权设备误拒。
+            let device_id = crate::ui_interface::get_uuid();
             let ok = if token.is_empty() {
                 false
             } else {
