@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -10,27 +11,62 @@ import 'models/platform_model.dart';
 
 /// mitook 首次启动授权门禁。
 ///
-/// 流程：
-///   1. 本地有会话令牌 -> 向 mitook 校验；校验通过直接放行，服务端不可达时
-///      对已授权设备做离线宽容（避免服务故障把所有人锁在门外）。
-///   2. 无会话令牌 -> 携带软件标识 + 设备 UUID + 本机 IP 请求授权挑战。
-///   3. 界面强制输入管理员在 mitook 后台生成的 4 位数字，校验通过才放行。
+/// 对接的是用户自建 mitook License Server 的公开客户端接口：
+///   1. 已授权设备：用本地保存的 access_token 调 /api/v1/auth/heartbeat。
+///   2. 首次启动：管理员在 mitook 后台生成 4 位授权码，客户端调
+///      /api/v1/auth/verify 激活并拿到 access_token。
+///
+/// 签名规则：按参数名升序拼 k1=v1&k2=v2，末尾追加 &key=app_secret，
+/// 整体做 MD5 并转 32 位大写十六进制。
 class MitookAuth {
-  // 授权服务地址以 XOR 字节数组存放，避免明文出现在 Dart AOT 快照中。
   static const int _xor = 0xA7;
+
+  // https://mi.tv6.top:2087
   static const List<int> _encBase = [
-    0xCF, 0xD3, 0xD3, 0xD7, 0xD4, 0x9D, 0x88, 0x88, 0xCA, 0xCE, 0xD3,
-    0xC8, 0xC8, 0xCC, 0x89, 0xD3, 0xD1, 0x91, 0x89, 0xD3, 0xC8, 0xD7,
+    0xCF, 0xD3, 0xD3, 0xD7, 0xD4, 0x9D, 0x88, 0x88, 0xCA, 0xCE, 0x89,
+    0xD3, 0xD1, 0x91, 0x89, 0xD3, 0xC8, 0xD7, 0x9D, 0x95, 0x97, 0x9F,
+    0x90,
   ];
+  // app_cc1afd7b7600aaf1
+  static const List<int> _encAppId = [
+    0xC6, 0xD7, 0xD7, 0xF8, 0xC4, 0xC4, 0x96, 0xC6, 0xC1, 0xC3, 0x90,
+    0xC5, 0x90, 0x91, 0x97, 0x97, 0xC6, 0xC6, 0xC1, 0x96,
+  ];
+  // mitook 后台「rust」软件的应用密钥
+  static const List<int> _encSecret = [
+    0xC6, 0x97, 0x96, 0x9E, 0xC6, 0x91, 0x94, 0x91, 0x95, 0x93, 0x92,
+    0x97, 0xC1, 0x94, 0x91, 0x96, 0x96, 0x90, 0xC2, 0xC4, 0x90, 0x94,
+    0x93, 0xC5, 0x96, 0x9F, 0xC1, 0x90, 0x9E, 0x95, 0x90, 0x92, 0x96,
+    0x96, 0x94, 0x9F, 0x93, 0x93, 0xC3, 0xC6, 0x96, 0x94, 0x95, 0x93,
+    0x94, 0xC1, 0x97, 0x92,
+  ];
+
   static const String _override = String.fromEnvironment('MITOOK_API_BASE');
   static String get baseUrl => _override.isNotEmpty
       ? _override
       : String.fromCharCodes(_encBase.map((b) => b ^ _xor));
-  static const String software = 'rustdesk';
+  static String get appId => String.fromCharCodes(_encAppId.map((b) => b ^ _xor));
+  static String get appSecret =>
+      String.fromCharCodes(_encSecret.map((b) => b ^ _xor));
+
   static const String _sessionKey = 'mitook-session-token';
   static const Duration _timeout = Duration(seconds: 12);
 
   static Uri _uri(String path) => Uri.parse('$baseUrl$path');
+
+  static String _sign(Map<String, Object> params) {
+    final keys = params.keys.toList()..sort();
+    final parts = <String>[];
+    for (final k in keys) {
+      final v = params[k].toString();
+      if (v.isEmpty) continue;
+      parts.add('$k=$v');
+    }
+    parts.add('key=$appSecret');
+    return md5.convert(utf8.encode(parts.join('&'))).toString().toUpperCase();
+  }
+
+  static int _ts() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
   static Future<String> _localIp() async {
     try {
@@ -54,15 +90,26 @@ class MitookAuth {
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode(body))
         .timeout(_timeout);
-    if (resp.statusCode >= 400) {
-      String msg = 'HTTP ${resp.statusCode}';
-      try {
-        final d = jsonDecode(resp.body);
-        if (d is Map && d['detail'] != null) msg = d['detail'].toString();
-      } catch (_) {}
-      throw Exception(msg);
+    Map<String, dynamic> data;
+    try {
+      data = jsonDecode(resp.body) as Map<String, dynamic>;
+    } catch (_) {
+      throw Exception('服务返回异常（HTTP ${resp.statusCode}）');
     }
-    return jsonDecode(resp.body) as Map<String, dynamic>;
+    if (resp.statusCode >= 400) {
+      throw Exception((data['message'] ?? 'HTTP ${resp.statusCode}').toString());
+    }
+    if (data['code'] != 0) {
+      final detail = data['data'];
+      String extra = '';
+      if (detail is Map && detail['status_text'] != null) {
+        extra = "（${detail['status_text']}）";
+      }
+      final msg = data['message'] ?? '请求失败';
+      throw Exception('$msg$extra');
+    }
+    final d = data['data'];
+    return d is Map<String, dynamic> ? d : <String, dynamic>{};
   }
 
   static Future<MitookResult> check() async {
@@ -76,59 +123,47 @@ class MitookAuth {
       return MitookResult.error('无法读取设备标识，请稍后重试。');
     }
 
-    final token = await bind.mainGetOption(key: _sessionKey);
-    if (token.trim().isNotEmpty) {
+    final token = (await bind.mainGetOption(key: _sessionKey)).trim();
+    if (token.isNotEmpty) {
       try {
-        final res = await _post('/api/v1/auth/validate', {
-          'software': software,
-          'device_id': uuid,
-          'session_token': token.trim(),
+        final ts = _ts();
+        final res = await _post('/api/v1/auth/heartbeat', {
+          'access_token': token,
+          'timestamp': ts,
+          'sign': _sign({'access_token': token, 'timestamp': ts}),
         });
-        if (res['valid'] == true) return const MitookResult.authorized();
+        if (res['status'] == 'normal') return const MitookResult.authorized();
       } catch (_) {
-        // 已授权设备在网络/服务暂时不可用时继续放行。
+        // 服务暂时不可达时，已持有令牌的设备继续放行，避免把人锁在门外。
         return const MitookResult.authorized();
       }
+      // 令牌已失效/过期/被撤销：清掉本地令牌，重新走授权码流程。
+      await bind.mainSetOption(key: _sessionKey, value: '');
     }
 
-    // 首次启动（或授权被删除）：请求挑战。
-    try {
-      final ip = await _localIp();
-      final res = await _post('/api/v1/auth/challenge', {
-        'software': software,
-        'device_id': uuid,
-        'device_name': Platform.resolvedExecutable
-            .split(Platform.pathSeparator)
-            .last,
-        'local_ip': ip,
-        'version': 'mitook-1.0',
-      });
-      if (res['status'] == 'authorized') {
-        await bind.mainSetOption(
-            key: _sessionKey, value: (res['session_token'] ?? '').toString());
-        return const MitookResult.authorized();
-      }
-      return MitookResult.pending(
-        (res['challenge_token'] ?? '').toString(),
-        uuid,
-        ip,
-      );
-    } catch (e) {
-      return MitookResult.error('无法连接 mitook 授权服务（$baseUrl）：$e');
-    }
+    final ip = await _localIp();
+    return MitookResult.pending(uuid, ip);
   }
 
-  static Future<MitookResult> submit(String challengeToken, String code) async {
-    if (code.length != 4 || !RegExp(r'^\d{4}$').hasMatch(code)) {
+  static Future<MitookResult> submit(String code) async {
+    final cleaned = code.trim();
+    if (cleaned.length != 4 || !RegExp(r'^\d{4}$').hasMatch(cleaned)) {
       return MitookResult.error('请输入 4 位数字授权码。');
     }
     try {
+      final ts = _ts();
       final res = await _post('/api/v1/auth/verify', {
-        'challenge_token': challengeToken,
-        'code': code,
+        'app_id': appId,
+        'auth_code': cleaned,
+        'timestamp': ts,
+        'sign': _sign({
+          'app_id': appId,
+          'auth_code': cleaned,
+          'timestamp': ts,
+        }),
       });
-      final st = (res['session_token'] ?? '').toString();
-      if (st.isEmpty) return MitookResult.error('服务端未返回会话令牌。');
+      final st = (res['access_token'] ?? '').toString();
+      if (st.isEmpty) return MitookResult.error('服务端未返回访问令牌。');
       await bind.mainSetOption(key: _sessionKey, value: st);
       return const MitookResult.authorized();
     } catch (e) {
@@ -141,27 +176,20 @@ enum MitookStatus { authorized, pending, error }
 
 class MitookResult {
   final MitookStatus status;
-  final String challengeToken;
   final String deviceId;
   final String localIp;
   final String message;
 
-  const MitookResult._(
-    this.status,
-    this.challengeToken,
-    this.deviceId,
-    this.localIp,
-    this.message,
-  );
+  const MitookResult._(this.status, this.deviceId, this.localIp, this.message);
 
   const MitookResult.authorized()
-      : this._(MitookStatus.authorized, '', '', '', '');
+      : this._(MitookStatus.authorized, '', '', '');
 
-  const MitookResult.pending(String token, String deviceId, String ip)
-      : this._(MitookStatus.pending, token, deviceId, ip, '');
+  const MitookResult.pending(String deviceId, String ip)
+      : this._(MitookStatus.pending, deviceId, ip, '');
 
   const MitookResult.error(String message)
-      : this._(MitookStatus.error, '', '', '', message);
+      : this._(MitookStatus.error, '', '', message);
 }
 
 /// 用该组件包住应用根组件，未授权时显示不可绕过的全屏门禁。
@@ -174,7 +202,7 @@ class MitookGate extends StatefulWidget {
 }
 
 class _MitookGateState extends State<MitookGate> {
-  MitookResult _result = const MitookResult.pending('', '', '');
+  MitookResult _result = const MitookResult.pending('', '');
   bool _checking = true;
   bool _submitting = false;
   final TextEditingController _code = TextEditingController();
@@ -198,7 +226,7 @@ class _MitookGateState extends State<MitookGate> {
 
   Future<void> _submit() async {
     setState(() => _submitting = true);
-    final r = await MitookAuth.submit(_result.challengeToken, _code.text.trim());
+    final r = await MitookAuth.submit(_code.text.trim());
     if (!mounted) return;
     setState(() {
       _submitting = false;
@@ -278,7 +306,7 @@ class _GateScreen extends StatelessWidget {
                     ),
                     const SizedBox(height: 8),
                     const Text(
-                      '本设备尚未获得使用授权。请联系管理员在 mitook 管理界面生成 4 位授权码后输入。',
+                      '本设备尚未获得使用授权。请联系管理员在 mitook 后台生成 4 位授权码后输入。',
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 13, color: Colors.black54),
                     ),
@@ -349,7 +377,7 @@ class _GateScreen extends StatelessWidget {
                       const SizedBox(height: 10),
                       TextButton(
                         onPressed: onRetry,
-                        child: const Text('重新获取授权请求'),
+                        child: const Text('重新检测授权状态'),
                       ),
                     ],
                   ],
