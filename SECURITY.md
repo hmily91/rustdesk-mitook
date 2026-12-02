@@ -9,7 +9,7 @@
 
 | 层次 | 措施 | 能挡住什么 | 挡不住什么 |
 |---|---|---|---|
-| 静态隐藏 | 服务器地址 / Key / API 地址以 XOR 字节数组编译，运行时解码 | `strings`、静态搜索、脚本小子 | 动态调试、内存 dump |
+| 静态隐藏 | 服务器地址 / Key / API 地址 / app_secret 以 XOR 字节数组编译，运行时解码 | `strings`、静态搜索、脚本小子 | 动态调试、内存 dump |
 | UI 隐藏 | `hide-server-settings=Y`，界面不显示服务器配置 | 普通用户改配置 | 直接改 `RustDesk2.toml` |
 | 配置锁定 | `OVERWRITE_SETTINGS` 覆盖 ID/中继/Key，UI 写入无效 | 通过界面改回公共服务器 | 逆向后改代码 |
 | 底层门禁 | 授权校验在 Rust 后端，未授权不发 `register_pk` | 只 patch Flutter 界面 | patch Rust 二进制 |
@@ -18,16 +18,18 @@
 ## 已实现的硬化
 
 1. **字符串混淆**：`src/mitook_guard.rs` 存的是 XOR 后的字节数组，`strings rustdesk.exe` 搜不到
-   `tv6.top` / `21116` / `770250`。Dart 侧 `flutter/lib/mitook_auth.dart` 同样处理，避免明文
-   进入 AOT 快照。
+   `tv6.top` / `21116` / `770250` / `https://mi.tv6.top:2087` / app_secret。Dart 侧
+   `flutter/lib/mitook_auth.dart` 同样处理，避免明文进入 AOT 快照。
 2. **Rust 层授权门禁**：`src/rendezvous_mediator.rs::register_pk()` 在发送注册包前检查
-   `mitook_guard::is_authorized()`；后台任务每 5 秒向 mitook 校验一次会话令牌。
-   即使把 Flutter 的门禁 UI 整个删掉，未授权设备依然无法向 hbbs 注册。
+   `mitook_guard::is_authorized()`；后台任务每 5 秒调用 mitook `/api/v1/auth/heartbeat`
+   校验一次 access_token。即使把 Flutter 的门禁 UI 整个删掉，未授权设备依然无法向 hbbs 注册。
 3. **配置锁定 + 界面隐藏**：ID/中继/Key/API 由 Rust 启动代码强制写入 `OVERWRITE_SETTINGS`，
    用户界面完全看不到该分区（`hide-server-settings=Y`）。
-4. **授权码安全**：4 位码 5 分钟过期、最多 5 次尝试、一次性使用、常量时间比较（`compare_digest`）。
-5. **服务端可撤销**：管理界面删除授权后，会话令牌立即失效，设备下次启动必须重新授权。
-6. **审计日志**：记录授权码生成、校验失败、授权成功、撤销等事件。
+4. **授权码安全**：对接 mitook 后台生成的 4 位授权码，有效期、未激活时效、最大激活次数由
+   管理界面设置；服务端有单 IP 每分钟 10 次的验证限流和签名时间戳防重放。
+5. **服务端可撤销**：管理界面删除授权码或激活记录后，access_token 立即失效，设备下次启动
+   必须重新输入授权码。
+6. **审计日志**：mitook 记录授权码生成、首次激活、异常 IP、心跳与撤销事件。
 
 ## 真正的防线：服务端准入
 
@@ -54,9 +56,10 @@ hbbs 启动时 `-k <随机 key>`，只有 mitook 在授权成功后才把当前 
 ## 还需要补强的点（建议）
 
 1. mitook 增加 `/api/internal/authorized` 内部端点，供 hbbs 查询，使用独立 Internal-Token。
-2. 对 `/api/v1/auth/challenge` 做 IP 级限流（如每分钟 10 次），防暴力枚举。
-3. 管理界面启用 HTTPS + IP 白名单；`MITOOK_ADMIN_TOKEN` 不要用默认值。
-4. 会话令牌增加签发时间，支持强制过期与批量吊销。
+2. 当前mitook客户端接口要求内置 `app_secret` 做 MD5 签名；逆向者仍可提取该密钥。
+   更稳妥的做法是改为服务端下发一次性 challenge，由客户端签名，不在包内长期保存应用密钥。
+3. 管理界面已通过 HTTPS 暴露在 `mi.tv6.top:2087`，建议再加 IP 白名单/二次验证，并定期更换管理员密码。
+4. 会话令牌（access_token）由 mitook 签发，删除授权码或激活记录即可批量吊销。
 5. 客户端二进制做签名，启动时校验自身哈希，检测被 patch（只能提高门槛，非绝对）。
 6. 关键配置写入 `HARD_SETTINGS` 而非 `OVERWRITE_SETTINGS`，进一步阻止运行时修改。
 
