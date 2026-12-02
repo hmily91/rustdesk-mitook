@@ -17,24 +17,22 @@
 
 | 文件 | 改动 |
 |---|---|
-| `flutter/lib/mitook_auth.dart` | 全屏门禁组件 `MitookGate`：请求挑战 → 用户输入 4 位码 → 校验 → 持久化会话令牌 |
+| `flutter/lib/mitook_auth.dart` | 全屏门禁组件 `MitookGate`：用户输入 4 位授权码 → 调 mitook `/api/v1/auth/verify` 激活 → 持久化 access_token |
 | `flutter/lib/main.dart` | `runApp(MitookGate(child: App()))` 包住桌面与移动端根组件 |
 | `src/rendezvous_mediator.rs` | `register_pk()` 前检查 `mitook_guard::is_authorized()`，未授权不向 hbbs 注册 |
-| `src/mitook_guard.rs` | 后台每 5 秒向 mitook 校验会话；网络故障时已授权设备离线宽容 |
+| `src/mitook_guard.rs` | 后台每 5 秒调用 `/api/v1/auth/heartbeat` 校验 access_token；网络故障时已授权设备离线宽容 |
+| `flutter/pubspec.yaml` / `pubspec.lock` | 增加 `crypto` 用于 MD5 签名 |
+| `Cargo.toml` / `Cargo.lock` | 增加 `md-5` 用于 Rust 侧心跳签名 |
 
-授权维度：`software + device_id`（device_id 用 RustDesk 的 `mainGetUuid()`）。
+对接的是用户自建 mitook License Server：软件条目 `rust`（`app_id=app_cc1afd7b7600aaf1`），
+授权码由管理后台生成，服务端按「软件 + 授权码 + 访问令牌」管理激活与心跳。
 
 ## 3. mitook 服务
 
-目录 `mitook/`：
+本定制版当前对接的是用户自建并运行在 NAS 上的 `hamily/mitook:latest` 授权容器
+（`https://mi.tv6.top:2087`），客户端接口为 `/api/v1/auth/verify`、`/api/v1/auth/heartbeat`。
 
-- `app.py` — FastAPI 服务，SQLite 持久化，客户端 API + 管理 API + 内部准入 API
-- `static/` — 管理界面（待授权、已授权设备、软件列表、授权日志）
-- `Dockerfile` / `docker-compose.yml`
-- `hbbs-admission/` — 服务端准入补丁（真正的防破解兜底）
-- `README.md` / `SECURITY.md`
-
-Docker Hub 镜像：`hamily/mitook:latest`、`hamily/mitook:1.0.0`
+仓库内 `mitook/` 目录保留的是早期自研版本，供参考与服务端准入改造使用，已不再作为本构建依赖。
 
 ## 4. CI
 
@@ -57,7 +55,7 @@ Docker Hub 镜像：`hamily/mitook:latest`、`hamily/mitook:1.0.0`
 | 中继服务器 | `tv6.top:21117` |
 | Key | `770250` |
 | API 服务器 | 空（OSS 版无 API） |
-| mitook | `https://mitook.tv6.top` |
+| mitook | `https://mi.tv6.top:2087` |
 
 > 上述明文只出现在文档里；二进制中均为 XOR 编码。
 
